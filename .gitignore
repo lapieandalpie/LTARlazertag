@@ -1,0 +1,21 @@
+# Android/Gradle build output
+build/
+app/build/
+.gradle/
+captures/
+*.iml
+.idea/
+local.properties
+
+# Debug artifacts from live testing (session dumps, not source)
+session_log.txt
+
+# Vendored third-party reference sources (GPL-3.0 and unlicensed code) -
+# kept locally for porting reference, not redistributed. See README for links.
+research/
+
+# Internal session logs - raw dev-session narrative, not meant for public
+# consumption. Kept locally as this project's own working history.
+CLAUDE_CHANGES.md
+CLAUDE_DISCOVERED.md
+CODING_SESSION.md

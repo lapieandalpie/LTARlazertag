@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#0A0A0A">
+
+    <!--
+    Splash/connect screen - TX and decode both auto-start in onCreate, then
+    this shows "Turn on your LTAR, then start game..." until the first real
+    COUNT-DOWN block arrives (i.e. the trigger's been pulled and a real game
+    is starting), at which point MainActivity.maybeAutoLaunchHud()
+    auto-launches CameraTestActivity - not gated on the handshake or
+    CHANGE-MODE, both of which are sent/attempted but neither is reliable
+    enough to gate the UI on (see CLAUDE_DISCOVERED.md, 2026-09-06).
+    No manual "Open HUD" fallback button here (removed 2026-09-07, user
+    confirmed live it wasn't functioning as a usable way back in) - closing
+    the HUD mid-game currently has no way back in from this screen.
+    -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:orientation="vertical"
+        android:gravity="center_horizontal"
+        android:padding="32dp">
+
+        <TextView
+            android:id="@+id/statusText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:textColor="#4FE3DB"
+            android:textSize="20sp"
+            android:fontFamily="sans-serif-medium"
+            android:paddingBottom="28dp"
+            android:text="Turn on your LTAR, then start game..." />
+
+    </LinearLayout>
+
+    <!-- Debug-only controls below, hidden by default (visibility="gone") rather
+         than deleted so a future debug session can re-enable them (set
+         visibility back to visible in this file, or use the ACTION_ENABLE_*
+         broadcasts in MainActivity.kt) without re-adding layout code. This
+         screen is normally driven entirely via adb broadcasts, never by
+         tapping these controls directly. -->
+    <ScrollView
+        android:id="@+id/logScrollView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="24dp">
+
+            <TextView
+                android:id="@+id/levelText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="#00FF66"
+                android:textSize="22sp"
+                android:fontFamily="monospace"
+                android:paddingBottom="24dp"
+                android:text="peak: --"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/decodeToggleButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Start Live Decode"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/statsText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="#00CCFF"
+                android:textSize="12sp"
+                android:fontFamily="monospace"
+                android:paddingTop="12dp"
+                android:paddingBottom="12dp"
+                android:text="mark=0 space=0 noise=0 bits=0 bytes=0 err=0"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/txToggleButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Start TX Idle Tone"
+                android:visibility="gone" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="#666666"
+                android:textSize="11sp"
+                android:paddingTop="8dp"
+                android:paddingBottom="16dp"
+                android:text="Plays the AFSK carrier on the LEFT channel (the gun's data-in channel) - required before the gun will talk at all. Also transmits any queued responses, e.g. CHALLENGE-RESPONSE."
+                android:visibility="gone" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="#AAAAAA"
+                android:textSize="12sp"
+                android:text="Send a custom block (hex bytes: type then data, e.g. C0 08 01 for WRITE-VARIABLE HostID=1). TX must be running."
+                android:visibility="gone" />
+
+            <EditText
+                android:id="@+id/commandInput"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:hint="tap to type hex bytes"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#666666"
+                android:fontFamily="monospace"
+                android:inputType="textVisiblePassword"
+                android:singleLine="true"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/sendCommandButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Send Block"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/logText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="#DDDDDD"
+                android:textSize="11sp"
+                android:fontFamily="monospace"
+                android:background="#000000"
+                android:padding="8dp"
+                android:visibility="gone" />
+
+        </LinearLayout>
+    </ScrollView>
+
+</FrameLayout>
