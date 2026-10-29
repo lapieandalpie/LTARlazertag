@@ -53,29 +53,38 @@ docs - see References below.
   |------|---------|
   | `b2` | Health - decrements only on hits *received*, never on your own trigger |
   | `b3` | Ammo remaining - decrements on real trigger pulls (not on dry-fire) |
-  | `b6` | Shield charge/time pool - drops while shield is raised |
-  | `b7` | General "a real event happened" tally (fire/shield/reload; not dry-fire) |
-  | `b8` | Free-running ~1/sec tick, unrelated to game state |
+  | `b6` | Shield time remaining, in seconds - drops while shield is raised |
+  | `b7` | Game clock, minutes |
+  | `b8` | Game clock, seconds (counts up in Grab & Go games) |
 
-  Full findings, including open discrepancies and everything still
-  unconfirmed, are tracked as they're discovered - see Project notes below.
+  `b0` (team/player) and `b1` (shield state, weapon mode) are bit-packed;
+  see the wiki's
+  [Tagger Status Block](https://wiki.lazerswarm.com/wiki/Tagger_Status_Block)
+  page for the full layout.
+
+For everything else learned so far - commands the phone can send, event
+blocks, volume requirements, game hosting, open questions - see
+[PROTOCOL.md](PROTOCOL.md). It's a work in progress, with every finding
+labelled by how well it's been confirmed, and some of it is likely wrong.
 
 ## Known open issue
 
-**Trigger lockup when firing into open space.** The gun sometimes stops
-accepting/reporting further trigger pulls mid-game - confirmed independent of
-this app's own TX behavior (the link's auth/keepalive traffic keeps flowing
-normally throughout a lockup). Firing toward a nearby reflective surface
-appears to reduce it; root cause not yet confirmed. Under active
-investigation.
+**Trigger lockup when firing into open space.** With the phone connected,
+the gun can stop accepting trigger pulls after a single shot if there's
+nothing nearby for the shot to reflect off. Firing at a wall a short
+distance away doesn't lock up, and any infrared the gun receives (e.g. from
+another gun) releases it. It happens even when the app isn't running, and
+unplugging the phone releases it immediately. So it appears to be caused by
+the phone's electrical presence on the jack, not by anything the app sends.
+Root cause not yet confirmed; see the open questions in
+[PROTOCOL.md](PROTOCOL.md#8-open-questions). Last investigated September 2026.
 
 ## Project notes
 
-Detailed, dated reverse-engineering findings (confirmed vs. speculated,
-open questions, live-test methodology) are kept in local project notes,
-not published here as they're closer to a running lab notebook than
-documentation - see [References](#references) for the primary sources this
-project was built from instead.
+The raw, dated lab notes behind this project (every test run, including
+theories later overturned) are kept locally and not published.
+[PROTOCOL.md](PROTOCOL.md) is the cleaned-up summary of what still stands;
+see [References](#references) for the primary sources it was built from.
 
 ## References
 
@@ -96,8 +105,61 @@ license before reusing their code):
   the audio-jack link this app decodes)
 - Lazerswarm forum, "LTAR TRRS Protocol" thread
 
+## Requirements
+
+- A Hasbro LTAR blaster with its phone cradle
+- An Android phone running Android 6.0 (API 23) or later with a real 3.5mm
+  TRRS headphone jack. USB-C/Lightning audio dongles are untested.
+- Developed and tested on one phone only: a Vodafone Smart Mini 7 (VFD 300,
+  MediaTek, Android 6.0). Other phones may need the decoder's timing
+  tolerances adjusted.
+- The phone has to recognise the cradle as a headset *with a microphone*.
+  The pin order is standard (CTIA, as on the iPhone 4 the gun was designed
+  for), but newer Android phones check the impedance of the plugged-in
+  device, and the gun doesn't look like a normal headset. One newer phone (a
+  Moto G34 5G) classed it as a line-out device with no mic, so the app could
+  hear nothing. See
+  [PROTOCOL.md](PROTOCOL.md#phone-compatibility-how-phones-decide-what-was-plugged-in).
+- To build: Android Studio, or the Android SDK (platform 35) plus JDK 17
+
 ## Build
 
-Standard Gradle/Android Studio project (`./gradlew assembleDebug`). No
+Standard Gradle/Android Studio project. Open the folder in Android Studio, or
+from the command line:
+
+```sh
+./gradlew assembleDebug
+adb install app/build/outputs/apk/debug/app-debug.apk
+```
+
+The Gradle wrapper downloads the right Gradle version on first run, and
+Android Studio creates `local.properties` (your SDK path) automatically. No
 external services or credentials required - the app talks to the gun directly
 over the audio jack.
+
+## Running it
+
+1. Dock the phone in the LTAR cradle so the gun is plugged into the
+   headphone jack, and turn the gun on.
+2. Launch **LTAR Probe** and grant microphone access (the gun's data comes in
+   on the mic line). The app starts transmitting the AFSK carrier and decoding
+   straight away - there's nothing to tap. It sets media volume to maximum
+   while transmitting, and currently leaves it there after you exit.
+3. Start a game on the gun. When the gun's countdown arrives, the app opens
+   the camera HUD automatically; grant camera access the first time.
+
+The main screen's buttons, log and hex "Send Block" field are leftovers from
+protocol debugging. The live-testing workflow drives them through `adb shell
+am broadcast` intents (`com.lazertag.ltarprobe.*` actions, listed in
+`MainActivity.kt`) rather than by tapping.
+
+## License
+
+GPL-3.0-or-later - see [LICENSE](LICENSE).
+
+Parts of the protocol layer (`AuthenticationCode.kt`, `Block.kt`,
+`BlockEncoder.kt`, `BlockTypeName.kt`, `SmartDeviceProtocolDecoder.kt`, and
+the AFSK decoding in `AfskDecoder.kt`) are Kotlin ports of
+[astrospark/SmartDeviceDebugger](https://github.com/astrospark/SmartDeviceDebugger),
+which is licensed under the GPL-3.0, so this project is distributed under the
+same license. No code from the other references above is included.

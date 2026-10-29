@@ -19,3 +19,6 @@ research/
 CLAUDE_CHANGES.md
 CLAUDE_DISCOVERED.md
 CODING_SESSION.md
+
+# macOS Finder metadata
+.DS_Store
