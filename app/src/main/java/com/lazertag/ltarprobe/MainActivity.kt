@@ -122,6 +122,9 @@ class MainActivity : Activity() {
     private var txAfter: ShortArray? = null
     private var txAfterPos = 0
 
+    private lateinit var jackDetector: LtarDetector
+    @Volatile private var jackState = JackState.NONE
+
     private lateinit var statusText: TextView
     private lateinit var levelText: TextView
     private lateinit var decodeToggleButton: Button
@@ -341,20 +344,49 @@ class MainActivity : Activity() {
             "LtarProbe:decodeWakeLock"
         ).apply { acquire() }
 
-        // TX carrier is never meant to be turned off by hand - the gun only talks
-        // while it's running, so start it automatically instead of waiting for a
-        // manual tap (the toggle button/explanation stay in the layout, just
-        // hidden, in case a future debug session needs to stop it via ACTION_STOP_TX).
-        startTx()
-        // Same reasoning for decode - this screen is driven entirely via adb
-        // broadcasts now (ACTION_START_DECODE/ACTION_SEND_BLOCK etc.), never by
-        // tapping the actual buttons, so there's no reason to wait for a manual
-        // "Start Live Decode" tap either.
-        requestPermissionAndStartDecode()
+        // The TX carrier and the decoder start by themselves - but only once an LTAR has
+        // been recognised on the jack (LtarDetector listens, it never plays anything).
+        // Before, the carrier started unconditionally at app start, at full media
+        // volume: harmless with the gun, a loud tone in the ears with headphones.
+        // Plug in + switch on is all the player does; unplugging stops everything again.
+        // (ACTION_START_TX/ACTION_START_DECODE still force them by hand for debugging.)
+        jackDetector = LtarDetector(this) { state -> onJackState(state) }
+        jackDetector.start()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), RECORD_AUDIO_REQUEST_CODE)
+        }
+    }
+
+    /** Called on the main thread whenever [LtarDetector] sees something new on the jack. */
+    private fun onJackState(state: JackState) {
+        jackState = state
+        appendLogLine("JACK $state")
+        if (state == JackState.LTAR) {
+            if (!transmitting) startTx()
+            if (!decoding) requestPermissionAndStartDecode()
+        } else {
+            if (transmitting) stopTx()
+            if (decoding) stopLiveDecode()
+        }
+        updateConnectingText()
+    }
+
+    private fun connectingText(elapsedSeconds: Long): String = when (jackState) {
+        JackState.NONE -> "Plug the LTAR into the headphone jack,\nthen switch it on."
+        JackState.CHECKING -> "Checking what is plugged in..."
+        JackState.HEADPHONES -> "No LTAR heard yet.\nSwitch it on (headphones are ignored)."
+        JackState.NO_MICROPHONE -> "Microphone permission is needed to find the LTAR."
+        JackState.LTAR -> "LTAR found. Start a game on the LTAR...\n(${elapsedSeconds}s)"
+    }
+
+    private fun updateConnectingText() {
+        if (debugUiEnabled) return
+        statusText.text = connectingText((System.currentTimeMillis() - connectStartMs) / 1000)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        jackDetector.stop()
         unregisterReceiver(commandReceiver)
         wakeLock?.let { if (it.isHeld) it.release() }
         synchronized(sessionLogLock) {
@@ -373,6 +405,8 @@ class MainActivity : Activity() {
         autoLaunchedHud = false
         autoSentChangeMode = false
         startConnectingUi()
+        // an LTAR that stayed silent for the whole listening time is looked for again
+        jackDetector.refresh()
     }
 
     override fun onPause() {
@@ -385,7 +419,7 @@ class MainActivity : Activity() {
         val ticker = object : Runnable {
             override fun run() {
                 val elapsed = (System.currentTimeMillis() - connectStartMs) / 1000
-                statusText.text = "Turn on your LTAR, then start game...\n(${elapsed}s)"
+                if (!debugUiEnabled) statusText.text = connectingText(elapsed)
                 uiHandler.postDelayed(this, 1000)
             }
         }
@@ -488,7 +522,9 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == RECORD_AUDIO_REQUEST_CODE) {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                startLiveDecode()
+                // now the jack can be listened to; the detector starts the decoder itself once it hears an LTAR
+                jackDetector.refresh(force = true)
+                if (jackState == JackState.LTAR && !decoding) startLiveDecode()
             } else {
                 statusText.text = "RECORD_AUDIO permission denied - cannot decode."
             }
