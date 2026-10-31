@@ -3,8 +3,11 @@
 > **Work in progress - parts of this are probably wrong.**
 >
 > These are findings from reverse-engineering one hobby project against two
-> real LTAR guns and one Android phone, collected over a couple of weeks in
-> August-September 2026. Several earlier conclusions in this project turned
+> real LTAR guns and two Android phones (a Vodafone Smart Mini 7 and a Samsung
+> Galaxy A3), collected in August-October 2026. The October findings (square
+> wave, recognition, game control) were cross-checked against NovaCoil's notes
+> (`docs/ltar.md`, branch `feature/ltar`), which reached the same results on
+> two LTARs and two Galaxy A8. Several earlier conclusions in this project turned
 > out to be wrong and were later overturned. The ones known to be wrong have
 > been left out, but anything here could be next. Treat it as a starting point
 > for your own testing, not a specification.
@@ -28,8 +31,10 @@ The README has the summary. This file has the detail behind it.
 | The link is the phone's 3.5mm TRRS jack (CTIA wiring: Tip = Left, Ring1 = Right, Ring2 = Ground, Sleeve = Mic). | Tested |
 | **Left** channel = data from the phone to the gun. **Right** channel = audio played through the gun's speaker. | Tested |
 | **Mic** (Sleeve) = data from the gun to the phone. | Tested |
-| The gun sends nothing at all until the phone plays a carrier tone on the Left channel. Without it, the gun stays silent even during a game. | Tested |
+| The gun sends no data blocks until the phone plays a carrier tone on the Left channel. Without it, the gun stays silent (apart from the idle tone below), even during a game. | Tested |
 | When the phone has nothing to send, it plays continuous "mark" (2000 Hz). The gun's own idle output is the same. | Reference + Tested |
+| **A switched-on gun puts a strong 2 kHz idle tone on the mic line by itself, before the phone plays anything.** Measured per 0.1 s window at 48 kHz with a Goertzel filter, relative to full scale: 2 kHz 0.63-0.81, 4 kHz 0.0003-0.0005 (peak about 28000). A switched-off gun and headphones give 0.0000. This is how the app recognises an LTAR without ever transmitting; threshold 2 kHz >= 0.05 and 20x stronger than 4 kHz. NovaCoil measured 0.21 on a Galaxy A8. | Tested (A3) + Reference (NovaCoil) |
+| **The phone must transmit a square wave at full level on the Left channel.** A sine, a lower level, or data on both channels is not understood (NovaCoil). Here, with a sine, one reply came back to 17 keep-alives, 10 team reads and 9 WRITE-GAMEs in one session; with the square wave every keep-alive, read, team write and WRITE-GAME was answered, within about 0.3-0.5 s. | Tested (A3, A/B in one afternoon) + Reference (NovaCoil) |
 | **Phone volume matters a lot.** On the test phone, commands were only reliably accepted at full media volume (15/15). At 14/15 the gun still talked, but stopped answering commands. | Tested (one phone) |
 | Android's "safe headphone volume" limiter can silently cap volume at 10/15 on the headset route. On the test phone it had to be dismissed through the phone's own volume warning before full volume stuck. | Tested (one phone) |
 | At full volume, the phone's receiver can pick up clean copies of its own transmissions. A phone-to-gun block type showing up on the receive side is probably echo, not a reply. | Tested |
@@ -89,6 +94,7 @@ Possible fixes for a phone that reports "line", none tested:
 | After a block's last byte, the sender adds 20 more mark cycles as a gap. | Reference + Tested |
 | Receiver rule: after a stop bit, a new start bit within 10 mark bits continues the same block; 14 mark bits in a row ends the block. | Reference |
 | Decoder tolerances used here (zero-crossing, 48 kHz sampling): mark = 9-48 samples per half-cycle, space = 2-8 samples per half-cycle, two matching half-cycles per bit. | Reference + Tested |
+| The transmitter builds one precomputed cycle per tone: a square wave (+32767 for the first half, -32768 for the second) on the Left channel, silence on the Right. | Tested |
 
 ## 3. Blocks
 
@@ -109,9 +115,11 @@ A block is `[type] [0 or more data bytes] [checksum]`.
 |---------|-------|
 | The gun always speaks first. Once it hears the carrier, it sends `CHALLENGE-CODE` (`0x4F`) with a 2-byte challenge. | Reference + Tested |
 | The phone replies with `CHALLENGE-RESPONSE` (`0xEF`) and a 2-byte answer computed by a fixed bit-shuffle (not real encryption); see [`AuthenticationCode.kt`](app/src/main/java/com/lazertag/ltarprobe/AuthenticationCode.kt). | Reference + Tested |
-| The gun repeats the challenge every 15-90 seconds or so; answer each one. | Tested |
+| The first challenge came 17-25 s after the carrier started. The gun repeats the challenge every 15-90 seconds or so; answer each one. | Tested |
+| **The gun answers commands long before the first challenge.** The keep-alive sent every 3 s from the start of the carrier was answered with `VARIABLE-CONTENTS [22 00]` on the first try (about 0.4 s, 1.4 s after recognition). The app counts that as "link up" and sends the keep-alive every 3 s only until then (NovaCoil does the same), then every 30 s. Waiting for the first challenge instead made the link look dead for 25 s. | Tested |
+| Commands sent before the first challenge was answered - team write, `WRITE-GAME`, `CHANGE-MODE [41 10]` - worked and did not shut the gun down (16:00:26-27, the first challenge came at 16:00:30). An older note in this project said `CHANGE-MODE` before the handshake shuts the gun down; that was seen with the sine and has not been reproduced. | Tested |
 | Keepalive: every 30 s, send `WRITE-VARIABLE` setting variable `0x22` (DeadMan Timer) to 0: `C0 22 00 1D`. The gun replies `VARIABLE-CONTENTS [22 00]`. | Reference + Tested |
-| There's a limited window after the gun powers on in which a game can be started. After it, the gun stops accepting start/hosting commands; power-cycling the gun reopens it. This is normal behaviour, so don't read a timeout as a failed command. | Tested |
+| `WRITE-GAME` is only sent from setup (as NovaCoil does); it has not been tried with the square wave while a game is running. The nine unanswered attempts of the first session were all made with the sine, three of them in setup, so they say nothing about a running game. The earlier note that a game can only be started in a short window after power-on was made with the sine and has not held up: with the square wave three games were started from the phone in a row, with the gun left to setup in between (16:02-16:05). | Tested |
 
 ## 5. What the gun reports
 
@@ -137,6 +145,10 @@ recorded session log exactly.
 time was left. *Tested, but the "always exactly 4" part hasn't been checked
 with timed holds.*
 
+**Status only during a game.** In setup (after power-on, before any game) no `TAGGER-STATUS` arrived in any of this October's sessions; the first one came with `MODE-CHANGED [50 10]`. Health and ammo can therefore not be read before a game - ask `READ-MODE` for the state instead (section 5, `GAME-MODE`). *Tested.*
+
+**Status of a game started from the phone** (section 7): `b0` = `0x08` for a team-1 game and `0x18` for a team-3 game (the player ID that was written, team << 3), `b2` = 10 (the health that was written), `b3` = 10, `b4 b5` = `FF FF` (unlimited reloads), `b6` = `0x1E` (the shield seconds that were written). `b1` bit 7 (`0x80`) was set in most statuses and clear in some; no pattern found. Team 2 and free for all have not been started in a game yet. *Tested.*
+
 ### `PRIORITY-UPDATE` (`0x01`) - sent immediately when something happens
 
 | Data | Meaning | Label |
@@ -150,9 +162,15 @@ The second byte matches `TAGGER-STATUS` `b1`. In the first byte, bit 6 = hit
 received, bit 5 = firing, bit 3 = reloading. *Reference (wiki).*
 
 `TOOK-HIT` (`0x06`) has never been seen, despite its name. Being hit
-showed up as the `PRIORITY-UPDATE [40 ...]` above. Being near another gun
-("danger" / proximity alert) didn't produce a reliable block of its own.
-*Tested, absence only.*
+showed up as the `PRIORITY-UPDATE [40 ...]` above. NovaCoil reports that it
+appears once all reports are switched on (`ENABLE-REPORTS`, `E2`); this app has
+never sent that. *Tested (absence) / Reference.*
+
+In a game against a second LTAR, a hit came as `PRIORITY-UPDATE [40 80 08]`
+(shield down) and cost exactly 1 health (10 -> 0 in ten hits). While the other
+gun was within range, `PROXIMITY-DETECT` (`0x04`) `[22 62]` and `LOCKED-ON`
+(`0x05`) `[22 62]` arrived about every 0.5 s - the LTAR's "danger" blocks, which
+earlier sessions had not seen. *Tested.*
 
 ### `MODE-CHANGED` (`0x19`)
 
@@ -167,15 +185,35 @@ flags (`0x10` = Grab & Go). *Reference (wiki) + Tested.*
 | `[61 12]` | Tagged out (health 0) |
 | `[00 00]` | Sleep (gun going off) |
 
-The game countdown also arrives as `COUNT-DOWN` (`0x18`), which this app uses to
-open the HUD. *Tested.*
+The high nibble of byte 0 is the mode: 0 sleep, 1 wake-up, 2 setup, 3 join (LTAR),
+4 countdown, 5 play, 6 tagged out, 7 game over, 8 debrief, 9 join (LTTO)
+(Lazerswarm wiki, "Mode Changed Block"). Seen here: 2, 4, 5 and 6.
+`[60 12]` comes when the health reaches 0, `[61 12]` about 2 s later. A tagged-out
+LTAR stayed in that mode for at least 35 s (it kept reporting health 0) and left
+it only through a power cycle (a truncated status, then `MODE-CHANGED [20 00]`
+about 2 s later) or through our own `CHANGE-MODE [20 00]`. *Tested.*
+
+The game countdown also arrives as `COUNT-DOWN` (`0x18`). In a trigger-started
+game it counts 10 to 0 once a second; after `CHANGE-MODE [41 10]` from the phone
+only `[00 00 00 00]` comes, and `[42 10]`, `[50 10]` follow within 2 s. *Tested.*
+
+### `GAME-MODE` (`0x40`) - the LTAR's answer to a mode command
+
+The LTAR answers `CHANGE-MODE` and `READ-MODE` (`0xF0`) with `GAME-MODE`, the mode
+it is in now (same byte layout as `MODE-CHANGED`): `[41 10]` after the start,
+`[20 00]` after `CHANGE-MODE [20 00]` and in answer to `READ-MODE` in setup. The
+`[20 00]` after `CHANGE-MODE [20 00]` came *without* a `MODE-CHANGED`, so a
+listener must follow both block types. `READ-MODE` is answered in about 0.3 s.
+*Tested.*
 
 ### `COMMAND-RESULT` (`0x50`) - the gun's answer to a phone command
 
 Data = `[command type, result]`. Result `01` = OK and `05` = wrong data length
-were both seen. `02` Busy, `03` Error, `04` Invalid block type and `06` Invalid
-parameter come from a community answer and haven't been checked against the
-wiki. *Tested (01, 05) / Unconfirmed (rest).*
+were both seen, and `03` came back for `LOWER-SHIELD` with the shield already
+down (NovaCoil calls it "wrong state"; the community answer said "Error").
+`02` Busy, `04` Invalid block type and `06` Invalid parameter come from a
+community answer and haven't been checked against the wiki.
+*Tested (01, 03, 05) / Unconfirmed (rest).*
 
 Some commands get no `COMMAND-RESULT` at all when their data is wrong; they
 are just ignored.
@@ -189,17 +227,21 @@ doesn't work.
 
 | Command | Data | Result | Label |
 |---------|------|--------|-------|
-| `READ-VARIABLE` `0xA0` | `[variable]` | Replies `VARIABLE-CONTENTS` `0x20 [variable, value]`. `A0 19 46` read the team number (2) correctly once; later repeats sometimes got no reply. | Tested |
-| `WRITE-VARIABLE` `0xC0` | `[variable, value]` | Replies `VARIABLE-CONTENTS` with the new value. Worked for `0x22` (keepalive) and `0x08` = 1 (Host ID). `0x08` = `0x2A` never got a reply. Writing team `0x19` mid-game had no visible effect. | Tested |
+| `READ-VARIABLE` `0xA0` | `[variable]` | Replies `VARIABLE-CONTENTS` `0x20 [variable, value]`. `A0 19 46` read the team number (2) correctly once; later repeats sometimes got no reply (sine). With the square wave every read was answered in about 0.35 s; in setup the team variable reads 0 until something is written. | Tested |
+| `WRITE-VARIABLE` `0xC0` | `[variable, value]` | Replies `VARIABLE-CONTENTS` with the new value. Worked for `0x22` (keepalive) and `0x08` = 1 (Host ID). `0x08` = `0x2A` never got a reply. Writing team `0x19` mid-game had no visible effect. In setup, `C0 19 t` was answered with `VARIABLE-CONTENTS [19 t]` for t = 0, 1, 2 and 3 (several rounds of each) and a read returned t; written during a countdown it was not taken (the read-back stayed 0). | Tested |
 | `FIRE-TAG` `0x97` | `[01]` (exactly 1 byte) | The gun fires (sound, light and the `[20 81]` event) but **ammo doesn't go down**, so it's not the same as pulling the trigger. Fast bursts trigger a short "mega shot" sound. | Tested |
-| `TAKE-HIT` `0x86` | `[00 01]` (exactly 2 bytes) | Hit sound and health drops by 2. `[00 00]`, `[00 02]` and `[01 01]` were ignored. Byte 0 might be a team or attacker ID; only `00` was tried in a team game. | Tested / Unconfirmed (byte meanings) |
+| `TAKE-HIT` `0x86` | `[00 01]` (exactly 2 bytes) | Hit sound and health drops by 2. `[00 00]`, `[00 02]` and `[01 01]` were ignored. Byte 0 might be a team or attacker ID; only `00` was tried in a team game. With the square wave `[00 01]` was answered `COMMAND-RESULT [86 01]` every time and took 2 health per hit (3 -> 1 -> 0); the last hit made the gun report tagged out (`MODE-CHANGED [60 12]`). | Tested / Unconfirmed (byte meanings) |
 | `RAISE-SHIELD` `0x94` | `[01]` | Raises the shield for real; it drains as usual. | Tested |
-| `LOWER-SHIELD` `0x95` | `[01]` | Ignored when the shield was already down; not tested with it up. | Unconfirmed |
-| `LOAD-AMMO` `0x96` | `[count]` | **Sets** ammo to that number (it doesn't add to it). `01` and `05` worked every time. `0A` (10, the max) worked once, then failed three times. | Tested |
+| `LOWER-SHIELD` `0x95` | `[01]` | With the shield already down: `COMMAND-RESULT [95 03]` (03 = wrong state). Not tested with the shield up. | Tested (down) / Unconfirmed (up) |
+| `LOAD-AMMO` `0x96` | `[count]` | **Sets** ammo to that number (it doesn't add to it). `01` and `05` worked every time. `0A` (10, the max) worked once, then failed three times (sine, no reload rounds in the game). With reload rounds in the game (`FF FF`, unlimited) and the square wave, `0A` after each start and `00` (empty the clip) were answered `COMMAND-RESULT [96 01]` every time, more than five times. NovaCoil: without reload rounds the answer is `50 96 03`. | Tested |
 | `ENABLE-WRITE` `0xC8` | `[4B DF]` | Unlocks a single `WRITE-LOCATION` (`0xDF`) only. Not needed for `WRITE-VARIABLE`. The gun reports success whatever two bytes you send. | Reference (wiki) |
 | `CHANGE-MODE` `0xE0` | `[01]` | Sometimes kept the gun from timing out for 20+ minutes, once failed after ~70 s. Sending it automatically on every connection coincided with trigger lockups and games ending early, so this app no longer sends it. | Tested (with a caveat - see below) |
 | `CHANGE-MODE` `0xE0` | `[02]` | **Turns the gun off.** Avoid it. | Tested |
 | `CHANGE-MODE` `0xE0` | `[40 44]` | Community tip: "start a countdown, LTAR individual game". Checksum checks out (`E0 40 44 9B`). One attempt was inconclusive because the gun had probably already timed out. | Unconfirmed |
+| `CHANGE-MODE` `0xE0` | `[41 10]` | **Starts the game that was written with `WRITE-GAME`, at once.** Mode 4 (countdown) state 1, flags `0x10` (free-for-all). Answered `GAME-MODE [41 10]`, `COUNT-DOWN [00 00 00 00]`, then `MODE-CHANGED [42 10]` and `[50 10]` within 2 s. From NovaCoil; confirmed here seven times out of seven (each answered by `GAME-MODE [41 10]` and ended in `[50 10]`). Never send it without a written game: NovaCoil says an empty game starts with 0 health. | Tested + Reference |
+| `CHANGE-MODE` `0xE0` | `[20 00]` | **Back to setup** (mode 2): answered `GAME-MODE [20 00]`, the game ends and the next `WRITE-GAME` is taken. Also lifts a tagged-out gun. With the sine it got no answer at all. The app does not use it for "Leave Game" any more: after it, the next game started with full health again. | Tested |
+| `READ-MODE` `0xF0` | none | Answered `GAME-MODE` with the current mode in about 0.3 s, also in setup (where no status is sent). The app asks right after the link is up, and again every 4 s while the gun reports tagged out. | Tested |
+| `WRITE-GAME` `0xC2` | 17 bytes, section 7 | Answered `GAME-CONTENTS` (`0x22`) with the same 17 bytes in about 0.5 s. | Tested |
 
 The wiki's mode table suggests `CHANGE-MODE [01]` really means "Sleep mode,
 wake up", and `[02]` an undocumented Sleep state, which would explain both
@@ -217,26 +259,64 @@ clearly still up: `READ-VARIABLE [19]` repeats, `LOAD-AMMO [0A]`, and
 signal level (see the volume notes), several sends queued close together, or
 some state inside the gun.
 
-## 7. Hosting a game from the phone (not working yet)
+## 7. Hosting a game from the phone
 
-The original app could set up a game and send it to the gun. That hasn't
-worked here yet.
+This works since the phone transmits a square wave (section 1). The earlier
+"not working" result came from the sine: the gun did not answer `WRITE-GAME` at
+all. The one `COMMAND-RESULT [C2 06]` of that time was most likely caused by the
+player ID `0x01` that was sent (NovaCoil: a player number in that byte is
+refused); that was not tried again.
 
-- `WRITE-GAME` (`0xC2`) takes 17 data bytes. The gun does receive it: one
-  payload got `COMMAND-RESULT [C2 06]`, probably "invalid parameter".
-  *Tested.*
-- Byte layout: bytes 0-11 match the IR "Announce Game" message, byte 12 =
-  Player ID, byte 13 = countdown seconds, bytes 14-16 = player bitmasks for
-  teams 1-3. *Reference (wiki) for 0-11 / Unconfirmed (community tip) for
-  12-16.*
-- Player ID probably uses the same team/player packing as `TAGGER-STATUS`
-  `b0`, so a single-team game would use `0x08`, not the `0x01` this app
-  currently sends. *Unconfirmed.*
-- `READ-GAME` (`0xA2`) is answered promptly with `GAME-CONTENTS` (`0x22`). On a
-  freshly connected gun it came back all zeros. *Tested.*
-- Untested plan: `WRITE-GAME` with a full payload, read it back with
-  `READ-GAME`, then `CHANGE-MODE [40 44]`, all inside the window right after
-  the gun powers on.
+**The sequence** (seven starts out of seven, from setup):
+
+1. Optional: `WRITE-VARIABLE [19 t]` with the team (0 = free for all, 1-3); the
+   gun confirms with `VARIABLE-CONTENTS [19 t]`.
+2. `WRITE-GAME` with the 17 bytes below -> `GAME-CONTENTS` with the same bytes
+   after about 0.5 s. If nothing comes back, send it again (the app waits 4 s,
+   three attempts) - but do **not** start without an answer: NovaCoil reports
+   that an empty game starts with 0 health.
+3. `CHANGE-MODE [41 10]` -> `GAME-MODE [41 10]`, `COUNT-DOWN [00 00 00 00]`,
+   `MODE-CHANGED [42 10]`, `MODE-CHANGED [50 10]` within about 2 s. There is no
+   countdown.
+4. `LOAD-AMMO [0A]` once `[50 10]` is in -> `COMMAND-RESULT [96 01]`. The status
+   already showed ammo 10 at that point, so it has not been shown to be needed;
+   NovaCoil sends it too.
+
+**The 17 `WRITE-GAME` bytes**, as the app sends them (they are what NovaCoil
+reads back from a trigger-started LTAR, with the health changed from 25 to 10):
+
+| Byte | Value | Meaning |
+|------|-------|---------|
+| 0 | `00` | game type (unclear) |
+| 1 | `FF` | game time; `FF` = unlimited |
+| 2 | `0A` | health. NovaCoil used `19` (25) so that the LTAR never takes its own player out; 10 is accepted here and matches the HUD's ten hearts. |
+| 3-4 | `FF FF` | reload rounds, low byte first; `FF FF` = unlimited. `LOAD-AMMO` needs reload rounds. |
+| 5 | `1E` | shield seconds (30) |
+| 6-8 | `00 00 00` | not understood |
+| 9 | `01` | not understood |
+| 10-11 | `0A 0A` | clip size / starting ammo, roles not told apart |
+| 12 | team << 3 | **player ID**: `08` team 1, `10` team 2, `18` team 3. A player *number* in it is refused (`COMMAND-RESULT [C2 06]`). |
+| 13 | `00` | countdown seconds |
+| 14-16 | `00 00 00` | team bitmasks, none |
+
+Team 1 (status `b0` = `0x08`) and team 3 (`b0` = `0x18`) were started in a game.
+Team 2 has not. Free for all is played in slot 1, as NovaCoil does; the
+`WRITE-VARIABLE [19 00]` is the only thing that says "free for all" to the gun.
+*Tested (1, 3) / Unconfirmed (2, free for all).*
+
+**Leaving a game.** `CHANGE-MODE [20 00]` ends the game and puts the gun back in
+setup - and the next `WRITE-GAME` then starts with full health again, so a player
+could heal by leaving and re-entering. The app therefore takes the player *out*
+instead: `LOAD-AMMO [00]`, `LOWER-SHIELD`, then `TAKE-HIT [00 01]` until the
+status shows health 0 (three hits from 3 health). The gun reports `MODE-CHANGED
+[60 12]` (tagged out) and says "You're out". It stays in mode 6 until it is
+switched off and on, and the app offers "Start Game" only while `READ-MODE`
+reports setup (mode 2) - so the lock survives unplugging and restarting the
+app, and ends with the power cycle (checked: after switching the gun off and on,
+`MODE-CHANGED [20 00]` came and the next game started). *Tested.*
+
+`READ-GAME` (`0xA2`) is answered promptly with `GAME-CONTENTS` (`0x22`). On a
+freshly connected gun it came back all zeros. *Tested (earlier session).*
 
 ## 8. Open questions
 
@@ -260,12 +340,20 @@ time, and voltage measurements on each contact. *Tested (symptoms) /
 Unconfirmed (cause).*
 
 Other open items:
-- What `b1`'s shield-state value `0x8D` means exactly.
-- What byte 0 of `TAKE-HIT` is, and whether other values work in a real team
-  game.
-- Why some commands are only intermittently answered.
-- Whether the team number can be changed from the phone at all.
-- Anything about hosting games (section 7).
+- What `b1`'s shield-state value `0x8D` means exactly, and why bit 7 (`0x80`)
+  is set in some statuses of games started from the phone and clear in others.
+- What byte 0 of `TAKE-HIT` is, and whether other values or a bigger damage
+  work (the app sends `[00 01]` repeatedly).
+- Whether team 2 and "free for all" start as expected, and what the unexplained
+  `WRITE-GAME` bytes (6-11, 13) do.
+- Whether `WRITE-GAME` is answered while a game is running.
+- Why replies were intermittent: with the sine, almost none came back; with the
+  square wave nearly all did. Corrupted blocks (`BAD` checksum) still show up
+  now and then, so a reply can still be lost.
+- Whether the trigger lockup above also happens with the square wave. Every
+  October test used it, but nobody fired into open space on purpose.
+- What `PROXIMITY-DETECT` / `LOCKED-ON` `[22 62]` encode (probably the other
+  gun's team and ID).
 
 ## 9. Sources
 
@@ -280,3 +368,11 @@ Other open items:
 - Lazerswarm forum, "LTAR TRRS Protocol" thread, and community members who
   shared the `GAME-CONTENTS` byte names, the `CHANGE-MODE [40 44]` packet and
   their receive-only ammo-counter design.
+- NovaCoil, branch `feature/ltar`, `docs/ltar.md` - an independent Android
+  implementation, tested on two LTARs and two Galaxy A8. Source of the
+  square-wave requirement, the idle-tone recognition, the 17 `WRITE-GAME`
+  bytes, `CHANGE-MODE [41 10]` and the "empty game starts with 0 health"
+  warning. Where this file says "NovaCoil" the point was read there; whatever
+  is labelled *Tested* was repeated on this project's hardware.
+- Lazerswarm wiki, "Mode Changed Block" - the mode table (sleep, setup,
+  countdown, play, tagged out, game over, debrief).

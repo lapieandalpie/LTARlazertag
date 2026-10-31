@@ -3,7 +3,8 @@
 A native Android app (Kotlin) that speaks Hasbro's LTAR "Smart Device" protocol
 directly over the headphone jack (AFSK-modulated audio, no extra hardware) and
 uses it to drive a live camera-overlay HUD: health, ammo, shield, team, and
-fire/hit animations sourced entirely from the real gun's link traffic.
+fire/hit animations sourced entirely from the real gun's link traffic. The
+game itself is run from the phone: pick a team, start a game, leave it.
 
 The LTAR (Lazer Tag Augmented Reality, 2012) is a laser-tag blaster with a
 cradle that docks a phone via its 3.5mm TRRS jack. The stock app used the
@@ -21,12 +22,22 @@ this app speaks. Don't confuse the two.
   reticle overlay
 - Health (row of hearts) and ammo (row of bullets) read from the gun's own
   status stream, no manual entry
-- Team number, once resolved via the gun's own variable-read reply
 - Shield-active overlay with its remaining-charge countdown
 - Fire-bolt and hit-flash animations synced to real trigger pulls and real
   incoming hits
-- Auto-launches into the HUD once a real game starts (trigger pulled), no
-  manual setup
+- Opens by itself as soon as an LTAR is plugged in and switched on (see
+  [Running it](#running-it)), no manual setup
+- **Team button** (top right): "Choose Team", then each tap picks the next of
+  Team 1 (red), Team 2 (blue), Team 3 (green), Free for all (purple). The pick
+  is written to the gun at once.
+- **Start Game / Leave Game** button (bottom right). Start writes a game for
+  the picked team into the gun and starts it, with no countdown. Leave takes
+  the player *out* of the running game (ammo 0, health 0) instead of resetting
+  it: the gun says "You're out" and the HUD shows a **Game over** popup. A
+  player who is out cannot start again until the gun is switched off and on -
+  otherwise Leave followed by Start would refill the health.
+- **Movable crosshair**: press and hold it to loosen it (it turns amber) and
+  drag it anywhere; tap it to fix it again. The spot is remembered.
 
 ## The Smart Device protocol (confirmed, from source)
 
@@ -35,6 +46,9 @@ docs - see References below.
 
 - **Modulation**: AFSK. Mark (bit=1) = 2000Hz, Space (bit=0) = 4000Hz. Each
   bit is exactly one full tone cycle - self-clocking, no separate baud clock.
+  The phone must transmit a **square wave at full level** on the left channel
+  (at full media volume): with a sine the gun answered about 1 command in 36,
+  with the square wave it answers them all.
 - **Framing**: 10-bit async UART-style frames (1 start + 8 data bits LSB-first
   + 1 stop bit) riding on the AFSK tones, plus a trailing spacer bit per byte.
 - **Blocks**: `[BlockType byte] [0+ data bytes] [checksum byte]`, checksum =
@@ -45,9 +59,22 @@ docs - see References below.
   phone runs a simple deterministic bit-shuffle (not real cryptography) and
   replies with `CHALLENGE-RESPONSE` (0xEF). While connected, the phone also
   sends a `WRITE-VARIABLE` (0xC0) keepalive every 30s (DeadMan Timer = 0) -
-  without it the gun times out the whole connection.
-- **`TAGGER-STATUS` (0x02)**, the gun's ~1/sec status broadcast, 9 data bytes
-  `[b0..b8]` - the field map this HUD is actually built on:
+  without it the gun times out the whole connection. The first challenge can
+  take 25 s, but the gun answers commands long before it: the app counts the
+  link as up when the gun answers a keepalive (about 1.4 s), and sends the
+  keepalive every 3 s until then.
+- **Recognition**: a switched-on gun puts a strong 2 kHz idle tone on the
+  microphone line by itself; headphones and a switched-off gun are silent. The
+  app only *listens* for it after a plug-in and never plays anything before
+  it has heard it (headphones would get the data tones at full volume).
+- **Game control**: `WRITE-GAME` (0xC2, 17 bytes, player ID = team << 3) is
+  answered with `GAME-CONTENTS`; `CHANGE-MODE [41 10]` then starts the game at
+  once. `CHANGE-MODE [20 00]` takes the gun back to setup, `READ-MODE` (0xF0)
+  reports the mode. Details and the exact bytes are in
+  [PROTOCOL.md](PROTOCOL.md#7-hosting-a-game-from-the-phone).
+- **`TAGGER-STATUS` (0x02)**, the gun's ~1/sec status broadcast while a game
+  is running (none in setup), 9 data bytes `[b0..b8]` - the field map this HUD
+  is actually built on:
 
   | Byte | Meaning |
   |------|---------|
@@ -104,14 +131,20 @@ license before reusing their code):
   Arduino library for the gun-to-gun IR protocol (a different subsystem from
   the audio-jack link this app decodes)
 - Lazerswarm forum, "LTAR TRRS Protocol" thread
+- NovaCoil (branch `feature/ltar`, `docs/ltar.md`) - another Android app that
+  drives an LTAR over the jack, developed in parallel. Its notes supplied the
+  square-wave requirement, the idle-tone recognition, the working `WRITE-GAME`
+  bytes and `CHANGE-MODE [41 10]`; each was re-checked on real hardware here
+  (see [PROTOCOL.md](PROTOCOL.md)). No code was copied from it.
 
 ## Requirements
 
 - A Hasbro LTAR blaster with its phone cradle
 - An Android phone running Android 6.0 (API 23) or later with a real 3.5mm
   TRRS headphone jack. USB-C/Lightning audio dongles are untested.
-- Developed and tested on one phone only: a Vodafone Smart Mini 7 (VFD 300,
-  MediaTek, Android 6.0). Other phones may need the decoder's timing
+- Developed on a Vodafone Smart Mini 7 (VFD 300, MediaTek, Android 6.0). The
+  recognition, link and game control were tested on a Samsung Galaxy A3 (2015,
+  SM-A300FU, Android 6.0.1). Other phones may need the decoder's timing
   tolerances adjusted.
 - The phone has to recognise the cradle as a headset *with a microphone*.
   The pin order is standard (CTIA, as on the iPhone 4 the gun was designed
@@ -139,14 +172,20 @@ over the audio jack.
 
 ## Running it
 
-1. Dock the phone in the LTAR cradle so the gun is plugged into the
-   headphone jack, and turn the gun on.
-2. Launch **LTAR Probe** and grant microphone access (the gun's data comes in
-   on the mic line). The app starts transmitting the AFSK carrier and decoding
-   straight away - there's nothing to tap. It sets media volume to maximum
-   while transmitting, and currently leaves it there after you exit.
-3. Start a game on the gun. When the gun's countdown arrives, the app opens
-   the camera HUD automatically; grant camera access the first time.
+1. Launch **LTAR Probe** and grant microphone access (the gun's data comes in
+   on the mic line).
+2. Dock the phone in the LTAR cradle so the gun is plugged into the headphone
+   jack, and switch the gun on - in either order. The app listens for the gun's
+   idle tone (it re-listens for 10 minutes if the gun is still off), and
+   plays nothing until it has heard it. Headphones are ignored.
+3. Once the gun is recognised the app starts transmitting, sets media volume to
+   maximum (it is put back when the gun is unplugged) and opens the camera HUD
+   by itself; grant camera access the first time. "Start Game" turns active
+   after a moment.
+4. Tap **Choose Team** to pick a team, then **Start Game**. Or start a game
+   with the gun's own trigger - the HUD follows it either way.
+5. **Leave Game** takes you out of the game. To play again, switch the gun off
+   and on.
 
 The main screen's buttons, log and hex "Send Block" field are leftovers from
 protocol debugging. The live-testing workflow drives them through `adb shell
