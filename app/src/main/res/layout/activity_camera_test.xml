@@ -39,4 +39,45 @@
         android:layout_marginTop="16dp"
         android:text="Close" />
 
+    <!-- Choose Team -> Team 1-3 / Free for all: each tap picks the next and writes it to the LTAR (GunState.chosenTeam). -->
+    <Button
+        android:id="@+id/teamButton"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="16dp"
+        android:layout_marginEnd="16dp"
+        android:minWidth="140dp"
+        android:text="Choose Team" />
+
+    <!-- Start Game / Leave Game: text and enabled state follow GunState.gameState and linkReady.
+         Sits above the health row, which the overlay draws flush on the bottom edge. -->
+    <Button
+        android:id="@+id/gameButton"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="16dp"
+        android:layout_marginBottom="72dp"
+        android:minWidth="140dp"
+        android:text="Start Game" />
+
+    <!-- Shown in the middle when the health runs out; a tap dismisses it. -->
+    <TextView
+        android:id="@+id/gameOverPopup"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="#CC000000"
+        android:gravity="center"
+        android:paddingStart="48dp"
+        android:paddingTop="24dp"
+        android:paddingEnd="48dp"
+        android:paddingBottom="24dp"
+        android:text="Game over"
+        android:textColor="#FF4757"
+        android:textSize="40sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
 </FrameLayout>

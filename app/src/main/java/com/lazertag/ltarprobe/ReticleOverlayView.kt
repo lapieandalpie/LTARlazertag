@@ -9,7 +9,11 @@ import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.util.AttributeSet
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import kotlin.math.hypot
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
@@ -73,6 +77,42 @@ class ReticleOverlayView @JvmOverloads constructor(
     private val burstPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val shieldOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+
+    // ---- movable crosshair ----
+    // Press and hold the crosshair: it comes loose (MOVABLE, drawn amber) and follows the finger. It stays movable after the
+    // finger is lifted; a tap on it fixes it where it is (FIXED) and reports the spot so the screen can remember it.
+    private var reticleFx = 0.5f
+    private var reticleFy = 0.5f
+    private var reticleMovable = false
+    private var grabbed = false
+    private var longPressFired = false
+    private var touchOnReticle = false
+    private var downX = 0f
+    private var downY = 0f
+    private var moved = false
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private val longPress = Runnable {
+        if (touchOnReticle && !moved && !reticleMovable) {
+            reticleMovable = true
+            grabbed = true
+            longPressFired = true
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            invalidate()
+        }
+    }
+
+    /** Called when a tap fixes the crosshair: its centre as a fraction of the view (0..1). */
+    var onReticleFixed: ((Float, Float) -> Unit)? = null
+
+    fun setReticleFraction(fx: Float, fy: Float) {
+        reticleFx = fx.coerceIn(0f, 1f)
+        reticleFy = fy.coerceIn(0f, 1f)
+        invalidate()
+    }
+
+    private val reticleX get() = width * reticleFx
+    private val reticleY get() = height * reticleFy
+    private val reticleSize get() = minOf(width, height) * 0.32f
 
     // ---- fire-bolt animation ----
     private var boltProgress = 0f
@@ -158,8 +198,9 @@ class ReticleOverlayView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val cx = width / 2f
-        val cy = height / 2f
+        // shots and bursts belong to the crosshair, wherever the player has put it
+        val cx = reticleX
+        val cy = reticleY
 
         drawReticle(canvas, cx, cy)
         drawBolt(canvas, cx, cy)
@@ -169,9 +210,10 @@ class ReticleOverlayView @JvmOverloads constructor(
     }
 
     private fun drawReticle(canvas: Canvas, cx: Float, cy: Float) {
-        val size = minOf(width, height) * 0.32f
+        val size = reticleSize
         val corner = size * 0.18f
-        cornerPaint.color = if (hp <= 0) danger else cyan
+        // amber while it is loose and can be dragged
+        cornerPaint.color = if (hp <= 0) danger else if (reticleMovable) amber else cyan
         dotPaint.color = cornerPaint.color
 
         canvas.drawCircle(cx, cy, size * 0.55f, ringPaint)
@@ -257,26 +299,7 @@ class ReticleOverlayView @JvmOverloads constructor(
         drawBulletRow(canvas, pad, bulletsY, bulletW, bulletH, bulletGap)
         labelPaint.textSize = 22f
 
-        // Only shown once there's a real confirmed team number, and with no
-        // caption label - the poll can take a while to resolve on this link
-        // (up to 15s, see GunState's TEAM_POLL_TIMEOUT_MS comment), and
-        // showing an intermediate/guessed state ("SYNCING...", "NO TEAM")
-        // risked reading as a wrong answer rather than "still working on it"
-        // (confirmed live 2026-09-04: a real Team 2 game briefly showed
-        // "NO TEAM" before the retry/timeout fix). Simpler to just stay quiet
-        // until it's sure - and a solo game never resolves to team>0 at all,
-        // so this doubles as "hidden for solo" with no extra check needed.
-        if (team > 0) {
-            // No background panel - just the colored text directly over the
-            // camera feed (confirmed live 2026-09-04: no box wanted here).
-            val idx = (team - 1).coerceIn(0, teamColors.size - 1)
-            labelPaint.color = teamColors[idx]
-            labelPaint.textSize = 24f
-            val text = "TEAM $team"
-            val w = labelPaint.measureText(text)
-            canvas.drawText(text, width / 2f - w / 2f, height - pad - 12f, labelPaint)
-            labelPaint.textSize = 22f
-        }
+        // The team is no longer drawn here: it is the "Choose Team" button at the top right (activity_camera_test.xml).
     }
 
     private fun drawHeartRow(canvas: Canvas, px: Float, py: Float, size: Float, gap: Float) {
@@ -395,6 +418,72 @@ class ReticleOverlayView @JvmOverloads constructor(
             Shader.TileMode.CLAMP
         )
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), flashPaint)
+    }
+
+    private var grabOffsetX = 0f
+    private var grabOffsetY = 0f
+
+    /**
+     * Only touches on the crosshair are taken; everything else falls through to the buttons and the camera. Crosshair: hold -> it comes loose and follows the finger (also after lifting it); tap -> it is fixed again.
+     */
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val x = event.x
+        val y = event.y
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchOnReticle = hypot(x - reticleX, y - reticleY) <= reticleSize * 0.6f
+                if (!touchOnReticle) return false
+                downX = x
+                downY = y
+                moved = false
+                longPressFired = false
+                grabbed = false
+                // the crosshair keeps its distance to the finger instead of jumping under it
+                grabOffsetX = reticleX - x
+                grabOffsetY = reticleY - y
+                if (touchOnReticle && !reticleMovable) {
+                    postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!moved && hypot(x - downX, y - downY) > touchSlop) {
+                    moved = true
+                    removeCallbacks(longPress)
+                }
+                if (touchOnReticle && reticleMovable && (grabbed || moved)) {
+                    grabbed = true
+                    reticleFx = ((x + grabOffsetX) / width).coerceIn(MARGIN, 1f - MARGIN)
+                    reticleFy = ((y + grabOffsetY) / height).coerceIn(MARGIN, 1f - MARGIN)
+                    invalidate()
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                removeCallbacks(longPress)
+                if (touchOnReticle && reticleMovable && !moved && !longPressFired) {
+                    // a plain tap on a loose crosshair fixes it
+                    reticleMovable = false
+                    onReticleFixed?.invoke(reticleFx, reticleFy)
+                    invalidate()
+                }
+                touchOnReticle = false
+                grabbed = false
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(longPress)
+                touchOnReticle = false
+                grabbed = false
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private companion object {
+        /** The crosshair's centre stays this far (as a fraction of the screen) from every edge. */
+        const val MARGIN = 0.05f
     }
 }
 
