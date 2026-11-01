@@ -25,6 +25,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -82,7 +83,10 @@ class MainActivity : Activity() {
     // lean live-gameplay operation; flip on for a future debugging session
     // that needs CAPTURE_START or the on-screen log/level meter.
     @Volatile private var debugUiEnabled = false
-    @Volatile private var squareWaveEnabled = false
+    // Square wave at full level is the default: NovaCoil found that an LTAR decodes ONLY that on the left channel (a sine or
+    // a lower level is "not understood"). With the old sine default this app got 1 reply to 17 keep-alives, 10 team
+    // reads and 9 WRITE-GAMEs in one test, 2026-10-31. ACTION_DISABLE_SQUARE_WAVE still switches back to the sine.
+    @Volatile private var squareWaveEnabled = true
     @Volatile private var autoLaunchedHud = false
     @Volatile private var autoSentChangeMode = false
     @Volatile private var autoChangeModeEnabled = false
@@ -121,6 +125,16 @@ class MainActivity : Activity() {
     private var rxAfterPos = 0
     private var txAfter: ShortArray? = null
     private var txAfterPos = 0
+
+    private lateinit var jackDetector: LtarDetector
+    @Volatile private var jackState = JackState.NONE
+
+    // Game control from the HUD. Nothing is sent to the LTAR before it has been authenticated: CHANGE-MODE before the
+    // challenge handshake makes the gun shut down (see CLAUDE_DISCOVERED.md).
+    @Volatile private var authenticated = false
+    @Volatile private var awaitingGameWrite = false
+    @Volatile private var loadAmmoOnPlaying = false
+    @Volatile private var teamPollTries = 0
 
     private lateinit var statusText: TextView
     private lateinit var levelText: TextView
@@ -175,6 +189,9 @@ class MainActivity : Activity() {
                 ACTION_DISABLE_DEBUG_UI -> { appendLogLine("TX  debug UI (log/level/capture) disabled"); debugUiEnabled = false }
                 ACTION_ENABLE_SQUARE_WAVE -> { squareWaveEnabled = true; appendLogLine("TX  square wave enabled"); restartTxIfRunning() }
                 ACTION_DISABLE_SQUARE_WAVE -> { squareWaveEnabled = false; appendLogLine("TX  square wave disabled (back to sine)"); restartTxIfRunning() }
+                ACTION_START_GAME -> startGame(intent.getIntExtra("team", GunState.TEAM_NOT_CHOSEN))
+                ACTION_LEAVE_GAME -> leaveGame()
+                ACTION_SET_TEAM -> writeTeam(intent.getIntExtra("team", GunState.TEAM_NOT_CHOSEN))
                 ACTION_ENABLE_AUTO_CHANGE_MODE -> { autoChangeModeEnabled = true; appendLogLine("TX  auto CHANGE-MODE=01 enabled") }
                 ACTION_DISABLE_AUTO_CHANGE_MODE -> { appendLogLine("TX  auto CHANGE-MODE=01 disabled"); autoChangeModeEnabled = false }
             }
@@ -255,6 +272,72 @@ class MainActivity : Activity() {
             }
             context.sendBroadcast(intent)
         }
+
+        /** HUD "Start Game": the LTAR plays a game for [team] (1-3). */
+        fun requestStartGame(context: Context, team: Int) {
+            context.sendBroadcast(Intent(ACTION_START_GAME).apply {
+                putExtra("team", team)
+                `package` = context.packageName
+            })
+        }
+
+        /** HUD "Leave Game". */
+        fun requestLeaveGame(context: Context) {
+            context.sendBroadcast(Intent(ACTION_LEAVE_GAME).apply { `package` = context.packageName })
+        }
+
+        /** HUD team button: write the picked team (0 = free for all, 1-3) to the LTAR. */
+        fun requestSetTeam(context: Context, team: Int) {
+            context.sendBroadcast(Intent(ACTION_SET_TEAM).apply {
+                putExtra("team", team)
+                `package` = context.packageName
+            })
+        }
+
+        private const val ACTION_START_GAME = "com.lazertag.ltarprobe.START_GAME"
+        private const val ACTION_LEAVE_GAME = "com.lazertag.ltarprobe.LEAVE_GAME"
+        private const val ACTION_SET_TEAM = "com.lazertag.ltarprobe.SET_TEAM"
+
+        /**
+         * WRITE-GAME is sent again when the LTAR has not answered after this long, up to this many times: replies on this
+         * link are not reliable (an unanswered challenge silences the LTAR for ~20 s, NovaCoil found), and the start only
+         * follows an answer - starting without one would start an EMPTY game with 0 health (NovaCoil docs/ltar.md).
+         */
+        private const val GAME_WRITE_RETRY_MS = 4_000L
+        private const val GAME_WRITE_MAX_ATTEMPTS = 3
+
+        /** After the start command: how long to wait for the LTAR to report "playing" before giving up. */
+        private const val START_TIMEOUT_MS = 15_000L
+        private const val MODE_POLL_FIRST_MS = 500L
+        private const val MODE_POLL_MS = 4_000L
+        private const val TAKE_OUT_STEP_MS = 700L
+        private const val TAKE_OUT_MAX_HITS = 8
+        private const val WAKE_ASK_FIRST_MS = 1_000L
+        private const val WAKE_ASK_MS = 3_000L
+        private const val TEAM_POLL_FIRST_MS = 1_500L
+        private const val TEAM_POLL_EVERY_MS = 4_000L
+        private const val TEAM_POLL_MAX_TRIES = 8
+
+        /**
+         * The 17 WRITE-GAME bytes of a game the LTAR accepts, copied from what NovaCoil reads back from a trigger-started
+         * LTAR (docs/ltar.md there): free-for-all, unlimited time (FF), 10 health, unlimited reloads (FF FF), 30 s shield,
+         * clip 10. The player ID is team << 3 - a player number in it is refused (our old default sent 0x01 and got
+         * COMMAND-RESULT [C2 06]). No countdown, no team masks.
+         */
+        private fun gameBytes(team: Int): List<Int> {
+            // Free for all (0) is played in slot 1, as NovaCoil does ("free-for-all plays as team 1"): the one setup known to start.
+            val slot = if (team in 1..3) team else 1
+            return listOf(
+                0x00, 0xFF, 0x0A, 0xFF, 0xFF, 0x1E, 0x00, 0x00, 0x00, 0x01, 0x0A, 0x0A,
+                slot shl 3, 0x00, 0x00, 0x00, 0x00,
+            )
+        }
+
+        /** CHANGE-MODE data: start the written game at once (mode 4 / state 1, flags 0x10 = free-for-all). */
+        private val START_MODE = listOf(0x41, 0x10)
+
+        // Not used any more: CHANGE-MODE [20 00] does take the LTAR back to setup (GAME-MODE [20 00], measured 2026-10-31), but
+        // "Leave Game" must not do that - see leaveGame(). (E0 02 switches the LTAR off: never send it.)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -278,6 +361,8 @@ class MainActivity : Activity() {
         commandInput = findViewById(R.id.commandInput)
         sendCommandButton = findViewById(R.id.sendCommandButton)
 
+        // after "Close" in the HUD, tapping the status text brings it back
+        statusText.setOnClickListener { if (jackState == JackState.LTAR) launchHud() }
         decodeToggleButton.setOnClickListener {
             if (decoding) stopLiveDecode() else requestPermissionAndStartDecode()
         }
@@ -321,6 +406,9 @@ class MainActivity : Activity() {
             addAction(ACTION_DISABLE_SQUARE_WAVE)
             addAction(ACTION_ENABLE_AUTO_CHANGE_MODE)
             addAction(ACTION_DISABLE_AUTO_CHANGE_MODE)
+            addAction(ACTION_START_GAME)
+            addAction(ACTION_LEAVE_GAME)
+            addAction(ACTION_SET_TEAM)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(commandReceiver, filter, Context.RECEIVER_EXPORTED)
@@ -341,20 +429,256 @@ class MainActivity : Activity() {
             "LtarProbe:decodeWakeLock"
         ).apply { acquire() }
 
-        // TX carrier is never meant to be turned off by hand - the gun only talks
-        // while it's running, so start it automatically instead of waiting for a
-        // manual tap (the toggle button/explanation stay in the layout, just
-        // hidden, in case a future debug session needs to stop it via ACTION_STOP_TX).
-        startTx()
-        // Same reasoning for decode - this screen is driven entirely via adb
-        // broadcasts now (ACTION_START_DECODE/ACTION_SEND_BLOCK etc.), never by
-        // tapping the actual buttons, so there's no reason to wait for a manual
-        // "Start Live Decode" tap either.
-        requestPermissionAndStartDecode()
+        // The TX carrier and the decoder start by themselves - but only once an LTAR has
+        // been recognised on the jack (LtarDetector listens, it never plays anything).
+        // Before, the carrier started unconditionally at app start, at full media
+        // volume: harmless with the gun, a loud tone in the ears with headphones.
+        // Plug in + switch on is all the player does; unplugging stops everything again.
+        // (ACTION_START_TX/ACTION_START_DECODE still force them by hand for debugging.)
+        jackDetector = LtarDetector(this) { state -> onJackState(state) }
+        jackDetector.start()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), RECORD_AUDIO_REQUEST_CODE)
+        }
+    }
+
+    /** Called on the main thread whenever [LtarDetector] sees something new on the jack. */
+    private fun onJackState(state: JackState) {
+        jackState = state
+        appendLogLine("JACK $state")
+        if (state == JackState.LTAR) {
+            if (!transmitting) startTx()
+            if (!decoding) requestPermissionAndStartDecode()
+            // the HUD is the app's screen: team, Start Game, crosshair. It opens as soon as the LTAR is found.
+            autoLaunchedHud = true
+            launchHud()
+            uiHandler.removeCallbacks(wakeAsk)
+            uiHandler.postDelayed(wakeAsk, WAKE_ASK_FIRST_MS)
+        } else {
+            if (transmitting) stopTx()
+            if (decoding) stopLiveDecode()
+            resetGameLink()
+        }
+        updateConnectingText()
+    }
+
+    /**
+     * Until the LTAR answers, the keep-alive (DeadMan timer to 0) is sent every [WAKE_ASK_MS] instead of every 30 s, as
+     * NovaCoil does: the first challenge alone took 25 s to come in a test, and the HUD could not offer Start Game before.
+     * The LTAR may still be switched off (its idle tone is there anyway); it is asked until it answers, however long.
+     */
+    private val wakeAsk = object : Runnable {
+        override fun run() {
+            if (!transmitting || authenticated || jackState != JackState.LTAR) return
+            sendBlock(0xC0, listOf(0x22, 0x00))
+            uiHandler.postDelayed(this, WAKE_ASK_MS)
+        }
+    }
+
+    /** The LTAR answered a command or sent its challenge: the link is up. Called on the decode thread, once per link. */
+    @Synchronized
+    private fun onLinkAnswered() {
+        if (authenticated) return
+        authenticated = true
+        GunState.setLinkReady(true)
+        gameLog("link up: the LTAR answered")
+        uiHandler.removeCallbacks(wakeAsk)
+        uiHandler.post {
+            startTeamPolling()
+            startModePolling()
+        }
+        // a team picked before the link was up goes to the LTAR now
+        val picked = GunState.chosenTeam
+        if (picked != GunState.TEAM_NOT_CHOSEN) writeTeam(picked)
+    }
+
+    /** The link is gone (unplugged, or being re-checked): nothing of a game or an answered challenge carries over. */
+    private fun resetGameLink() {
+        authenticated = false
+        awaitingGameWrite = false
+        loadAmmoOnPlaying = false
+        takingOut = false
+        uiHandler.removeCallbacks(takeOutStep)
+        uiHandler.removeCallbacks(wakeAsk)
+        uiHandler.removeCallbacks(teamPoll)
+        uiHandler.removeCallbacks(modePoll)
+        GunState.setLinkReady(false)
+        GunState.setGameState(GunState.GameState.IDLE)
+    }
+
+    private fun launchHud() {
+        runOnUiThread {
+            stopConnectingUi()
+            // singleTop: a HUD that is already on screen is reused, not stacked
+            startActivity(Intent(this, CameraTestActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        }
+    }
+
+    // --- game control from the HUD ---
+
+    /** Asks the tagger for its team number (READ-VARIABLE [19]) until it answers; replies on this link are not reliable. */
+    private val teamPoll = object : Runnable {
+        override fun run() {
+            if (!transmitting || !authenticated) return
+            if (GunState.team in 1..3 || teamPollTries >= TEAM_POLL_MAX_TRIES) return
+            teamPollTries++
+            sendBlock(0xA0, listOf(0x19))
+            uiHandler.postDelayed(this, TEAM_POLL_EVERY_MS)
+        }
+    }
+
+    private fun startTeamPolling() {
+        teamPollTries = 0
+        uiHandler.removeCallbacks(teamPoll)
+        uiHandler.postDelayed(teamPoll, TEAM_POLL_FIRST_MS)
+    }
+
+    /**
+     * Asks the LTAR for its mode (READ-MODE, answered with GAME-MODE) once the link is up, and again every [MODE_POLL_MS]
+     * while it is unknown or the LTAR sits "out" (mode 6-8): "Start Game" is free only in setup (GunState.canStartGame),
+     * and a power cycle - which ends being out - must be noticed even if the LTAR announces nothing when it boots.
+     */
+    private val modePoll = object : Runnable {
+        override fun run() {
+            if (!transmitting || !authenticated) return
+            val mode = GunState.lastMode
+            if (mode != GunState.MODE_UNKNOWN && mode !in 6..8) return
+            sendBlock(0xF0, emptyList())
+            uiHandler.postDelayed(this, MODE_POLL_MS)
+        }
+    }
+
+    private fun startModePolling() {
+        uiHandler.removeCallbacks(modePoll)
+        uiHandler.postDelayed(modePoll, MODE_POLL_FIRST_MS)
+    }
+
+    /** "Start Game": writes the app's game for [team] into the LTAR; the start follows its answer (see the block handler). */
+    private fun startGame(team: Int) {
+        if (!transmitting || !authenticated) {
+            gameLog("start refused: the link to the LTAR is not up yet")
+            return
+        }
+        if (team !in GunState.FREE_FOR_ALL..3) {
+            gameLog("start refused: no team chosen")
+            return
+        }
+        if (GunState.gameState != GunState.GameState.IDLE) return
+        GunState.setGameState(GunState.GameState.STARTING)
+        loadAmmoOnPlaying = true
+        gameLog("start: team $team (0 = free for all)")
+        writeGameAttempt(team, 1)
+    }
+
+    /**
+     * One WRITE-GAME. If no answer has come after [GAME_WRITE_RETRY_MS] it is sent again, up to [GAME_WRITE_MAX_ATTEMPTS]
+     * times; then the start is given up (the HUD offers "Start Game" again).
+     */
+    private fun writeGameAttempt(team: Int, attempt: Int) {
+        awaitingGameWrite = true
+        gameLog("WRITE-GAME attempt $attempt of $GAME_WRITE_MAX_ATTEMPTS")
+        sendBlock(0xC2, gameBytes(team))
+        uiHandler.postDelayed({
+            if (!awaitingGameWrite || GunState.gameState != GunState.GameState.STARTING) return@postDelayed
+            if (attempt < GAME_WRITE_MAX_ATTEMPTS) {
+                writeGameAttempt(team, attempt + 1)
+            } else {
+                gameLog("WRITE-GAME was never answered - start given up")
+                awaitingGameWrite = false
+                loadAmmoOnPlaying = false
+                GunState.setGameState(GunState.GameState.IDLE)
+            }
+        }, GAME_WRITE_RETRY_MS)
+    }
+
+    /** The picked team goes to the LTAR as its Team variable (0x19): free for all = 0. */
+    private fun writeTeam(team: Int) {
+        if (team !in GunState.FREE_FOR_ALL..3) return
+        if (!transmitting || !authenticated) {
+            gameLog("team $team picked - it is written when the link is up")
+            return
+        }
+        gameLog("team $team -> WRITE-VARIABLE [19 %02X]".format(team))
+        sendBlock(0xC0, listOf(0x19, team))
+    }
+
+    /** Game control events also go to logcat (Log.i): the plain TX/BLOCK debug lines drown in the TX latency spam. */
+    private fun gameLog(message: String) {
+        Log.i(TAG, "GAME $message")
+        appendLogLine("GAME $message")
+    }
+
+    /** "Leave Game": the player is taken out of the running game (ammo 0, health 0), see below. */
+    private fun leaveGame() {
+        awaitingGameWrite = false
+        loadAmmoOnPlaying = false
+        if (!transmitting || !authenticated) {
+            // no link: there is nothing to tell the LTAR
+            GunState.setGameState(GunState.GameState.IDLE)
+            return
+        }
+        if (takingOut || GunState.gameState != GunState.GameState.PLAYING) return
+        // Leaving takes the player OUT instead of back to setup: with E0 [20 00] the LTAR went to setup and a new game
+        // brought the health back to 10 at once - a way to heal. Out means ammo 0 and health 0: the LTAR says "You're out",
+        // reports tagged out (the HUD shows "Game over"), and keeps reporting health 0 until it is switched off and on,
+        // which is what locks "Start Game" (GunState.canStartGame).
+        takingOut = true
+        takeOutHits = 0
+        gameLog("leave: taking the player out (ammo 0, health 0)")
+        sendBlock(0x96, listOf(0x00)) // LOAD-AMMO 0
+        sendBlock(0x95, listOf(0x01)) // LOWER-SHIELD: a raised shield blocks hits
+        uiHandler.postDelayed(takeOutStep, TAKE_OUT_STEP_MS)
+    }
+
+    @Volatile private var takingOut = false
+    private var takeOutHits = 0
+
+    /**
+     * TAKE-HIT [00 01] takes 2 health per hit (tested earlier; other values were ignored). Hits go out until the LTAR itself
+     * reports health 0 - the status comes once a second, so one or two hits too many may be sent, which does no harm.
+     */
+    private val takeOutStep = object : Runnable {
+        override fun run() {
+            if (!takingOut) return
+            if (GunState.health <= 0) {
+                takingOut = false
+                gameLog("the player is out")
+                return
+            }
+            if (takeOutHits >= TAKE_OUT_MAX_HITS) {
+                takingOut = false
+                gameLog("could not take the player out after $takeOutHits hits")
+                Toast.makeText(this@MainActivity, "Could not take the player out", Toast.LENGTH_LONG).show()
+                return
+            }
+            takeOutHits++
+            sendBlock(0x86, listOf(0x00, 0x01)) // TAKE-HIT
+            uiHandler.postDelayed(this, TAKE_OUT_STEP_MS)
+        }
+    }
+
+    /** The launcher icon was tapped again: the single instance comes forward, and the HUD with it. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (jackState == JackState.LTAR) launchHud()
+    }
+
+    private fun connectingText(elapsedSeconds: Long): String = when (jackState) {
+        JackState.NONE -> "Plug the LTAR into the headphone jack,\nthen switch it on."
+        JackState.CHECKING -> "Checking what is plugged in..."
+        JackState.HEADPHONES -> "No LTAR heard yet.\nSwitch it on (headphones are ignored)."
+        JackState.NO_MICROPHONE -> "Microphone permission is needed to find the LTAR."
+        JackState.LTAR -> "LTAR found. Start a game on the LTAR...\n(${elapsedSeconds}s)"
+    }
+
+    private fun updateConnectingText() {
+        if (debugUiEnabled) return
+        statusText.text = connectingText((System.currentTimeMillis() - connectStartMs) / 1000)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        jackDetector.stop()
         unregisterReceiver(commandReceiver)
         wakeLock?.let { if (it.isHeld) it.release() }
         synchronized(sessionLogLock) {
@@ -373,6 +697,8 @@ class MainActivity : Activity() {
         autoLaunchedHud = false
         autoSentChangeMode = false
         startConnectingUi()
+        // an LTAR that stayed silent for the whole listening time is looked for again
+        jackDetector.refresh()
     }
 
     override fun onPause() {
@@ -385,7 +711,7 @@ class MainActivity : Activity() {
         val ticker = object : Runnable {
             override fun run() {
                 val elapsed = (System.currentTimeMillis() - connectStartMs) / 1000
-                statusText.text = "Turn on your LTAR, then start game...\n(${elapsed}s)"
+                if (!debugUiEnabled) statusText.text = connectingText(elapsed)
                 uiHandler.postDelayed(this, 1000)
             }
         }
@@ -488,7 +814,9 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == RECORD_AUDIO_REQUEST_CODE) {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                startLiveDecode()
+                // now the jack can be listened to; the detector starts the decoder itself once it hears an LTAR
+                jackDetector.refresh(force = true)
+                if (jackState == JackState.LTAR && !decoding) startLiveDecode()
             } else {
                 statusText.text = "RECORD_AUDIO permission denied - cannot decode."
             }
@@ -555,7 +883,9 @@ class MainActivity : Activity() {
                         Log.d(TAG, "TAGGER-STATUS changed: $block")
                         appendLogLine("TAGGER-STATUS changed: $block")
                     }
-                    GunState.updateFromTaggerStatus(block.data)
+                    // Only a status that checks out: a corrupted one (seen in the log, "BAD") could carry a health of 0 and
+                    // end the game, or lock Start Game, for nothing.
+                    if (block.checksumValid) GunState.updateFromTaggerStatus(block.data)
                     return
                 }
                 // HUD auto-launch keyed off COUNT-DOWN (0x18) rather than the auth
@@ -589,8 +919,51 @@ class MainActivity : Activity() {
                         sendBlock(0xA0, listOf(0x19))
                     }
                 }
+                // GAME-MODE (0x40) is the LTAR's answer to our CHANGE-MODE: it reports the mode it is in now. Seen 2026-10-31:
+                // [41 10] after the start, [20 00] after "Leave Game" - the latter came WITHOUT a MODE-CHANGED [20 00].
+                if (block.blockType == 0x40 && block.checksumValid) {
+                    GunState.onModeChanged(block.data)
+                }
+                if (block.blockType == 0x19 && block.checksumValid) {
+                    // the HUD's game state (Start Game / Leave Game / Game over) follows the LTAR's own mode
+                    GunState.onModeChanged(block.data)
+                    if (loadAmmoOnPlaying && block.data.firstOrNull()?.shr(4) == 5) {
+                        // a game started from the HUD: fill the clip, as NovaCoil does after its start
+                        loadAmmoOnPlaying = false
+                        sendBlock(0x96, listOf(0x0A))
+                    }
+                }
+                // any VARIABLE-CONTENTS means the LTAR hears us and answers: that is "link up" (like NovaCoil)
+                if (block.blockType == 0x20 && block.checksumValid) onLinkAnswered()
                 if (block.blockType == 0x20 && block.data.size >= 2 && block.data[0] == 0x19) {
                     GunState.onTeamConfirmed(block.data[1])
+                    teamPollTries = TEAM_POLL_MAX_TRIES // answered: stop asking
+                }
+                // The answer to our WRITE-GAME is GAME-CONTENTS (0x22), or COMMAND-RESULT [C2 06] if the game was refused.
+                // Only then is the game started (CHANGE-MODE [41 10]); one shot, whichever answer comes first.
+                if (awaitingGameWrite && block.checksumValid) {
+                    val accepted = block.blockType == 0x22 ||
+                        (block.blockType == 0x50 && block.data.size >= 2 && block.data[0] == 0xC2 && block.data[1] == 0x01)
+                    val refused = block.blockType == 0x50 && block.data.size >= 2 &&
+                        block.data[0] == 0xC2 && block.data[1] != 0x01
+                    if (accepted) {
+                        awaitingGameWrite = false
+                        gameLog("game written, answer $block - starting (CHANGE-MODE [41 10])")
+                        sendBlock(0xE0, START_MODE)
+                        // the start must show up as "playing" soon, or it is given up
+                        uiHandler.postDelayed({
+                            if (GunState.gameState == GunState.GameState.STARTING) {
+                                gameLog("no playing mode reported after the start - given up")
+                                loadAmmoOnPlaying = false
+                                GunState.setGameState(GunState.GameState.IDLE)
+                            }
+                        }, START_TIMEOUT_MS)
+                    } else if (refused) {
+                        awaitingGameWrite = false
+                        loadAmmoOnPlaying = false
+                        gameLog("game refused by the LTAR: $block")
+                        GunState.setGameState(GunState.GameState.IDLE)
+                    }
                 }
                 // Informational only - CHANGE-MODE is sent on a fixed timer in
                 // sendHostGameData() regardless of whether this reply ever arrives
@@ -623,6 +996,7 @@ class MainActivity : Activity() {
                     val response = AuthenticationCode.generateResponse(challenge)
                     if (autoAuthEnabled) {
                         sendBlock(0xEF, listOf((response shr 8) and 0xFF, response and 0xFF))
+                        onLinkAnswered()
                         noteSessionWarmupAuthenticated()
                         maybeSendArmedHostGameAfterAuth(block)
                         maybeSendArmedBlockAfterAuth(block)
@@ -1087,11 +1461,8 @@ class MainActivity : Activity() {
         if (autoLaunchedHud) return
         autoLaunchedHud = true
         appendLogLine("TX  countdown detected - launching HUD")
-        runOnUiThread {
-            stopConnectingUi()
-            statusText.text = "Starting..."
-            startActivity(Intent(this, CameraTestActivity::class.java))
-        }
+        runOnUiThread { statusText.text = "Starting..." }
+        launchHud()
     }
 
     /** Real `20 VARIABLE-CONTENTS` warmup ACKs and how long to wait before sending the

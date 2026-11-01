@@ -2,6 +2,7 @@ package com.lazertag.ltarprobe
 
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 
 /**
  * In-process bridge between MainActivity's decode loop (which owns the real
@@ -48,7 +49,126 @@ object GunState {
     @Volatile var team: Int = TEAM_UNKNOWN
         private set
 
+    enum class GameState {
+        /** No game: the LTAR sits in setup. The HUD offers "Start Game". */
+        IDLE,
+
+        /** The app wrote its game and started it (or a countdown is running); waiting for the LTAR's "playing". */
+        STARTING,
+        PLAYING,
+
+        /** Health ran out (or the game ended): the HUD shows "Game over". The player is still "in" until "Leave Game". */
+        OVER,
+    }
+
+    @Volatile var gameState: GameState = GameState.IDLE
+        private set
+
+    /** The audio link to a recognised LTAR is up and authenticated: commands will be answered. */
+    @Volatile var linkReady: Boolean = false
+        private set
+
+    const val TEAM_NOT_CHOSEN = -1
+
+    /** FREE_FOR_ALL is team 0; 1-3 are the teams. */
+    const val FREE_FOR_ALL = 0
+
+    /**
+     * What the player picked with the HUD's team button: [TEAM_NOT_CHOSEN] ("Choose Team"), [FREE_FOR_ALL] or 1-3.
+     * It is what a game starts with, and it is written to the LTAR as soon as it is picked. The number the tagger
+     * reports ([team]) is only read, never shown as the choice.
+     */
+    @Volatile var chosenTeam: Int = TEAM_NOT_CHOSEN
+        private set
+
+    /** The button's next pick: Choose Team -> Team 1 -> Team 2 -> Team 3 -> Free for all -> Team 1 ... Returns it. */
+    fun cycleTeam(): Int {
+        val next = when (chosenTeam) {
+            TEAM_NOT_CHOSEN -> 1
+            1, 2 -> chosenTeam + 1
+            3 -> FREE_FOR_ALL
+            else -> 1
+        }
+        chosenTeam = next
+        mainHandler.post { listener?.onGameStateChanged() }
+        return next
+    }
+
+    /** Text of the HUD's team button. */
+    fun teamLabel(): String = when (chosenTeam) {
+        TEAM_NOT_CHOSEN -> "Choose Team"
+        FREE_FOR_ALL -> "Free for all"
+        else -> "Team $chosenTeam"
+    }
+
+    const val MODE_UNKNOWN = -1
+    const val MODE_SETUP = 2
+
+    /**
+     * The LTAR's own mode (high nibble of the last MODE-CHANGED / GAME-MODE it sent), or [MODE_UNKNOWN] until it has
+     * reported one. The app asks (READ-MODE) as soon as the link is up: the LTAR sends no TAGGER-STATUS in setup, so
+     * health cannot tell (measured 2026-10-31: no status at all before a game starts).
+     */
+    @Volatile var lastMode: Int = MODE_UNKNOWN
+        private set
+
+    /**
+     * "Start Game" is offered only while the LTAR itself sits in setup. A player who left or died stays in mode 6
+     * (tagged out) until the LTAR is switched off and on - and the LTAR keeps that, so the lock needs no state of its
+     * own: it survives unplugging and restarting the app, and it ends exactly with a power cycle.
+     */
+    val canStartGame: Boolean
+        get() = linkReady && lastMode == MODE_SETUP
+
+    fun setLinkReady(ready: Boolean) {
+        if (linkReady == ready) return
+        linkReady = ready
+        // what the LTAR last reported is stale once the link is gone: ask again when it is back
+        if (!ready) lastMode = MODE_UNKNOWN
+        mainHandler.post { listener?.onGameStateChanged() }
+    }
+
+    fun setGameState(state: GameState) {
+        if (gameState == state) return
+        Log.i("LtarProbe", "GAME state $gameState -> $state (health=$health ammo=$ammo)")
+        gameState = state
+        // a new game must not see the last game's numbers as "changes" (a stale 0 health is not a fresh death)
+        if (state == GameState.STARTING) {
+            lastHealth = null
+            lastHealthForGameOver = null
+            lastAmmo = null
+        }
+        mainHandler.post { listener?.onGameStateChanged() }
+    }
+
+    /**
+     * Follows the LTAR's own MODE-CHANGED block (byte 0: mode in the high nibble). Modes from the Lazerswarm wiki:
+     * 0 sleep, 2 setup, 4 countdown, 5 play, 6 tagged out, 7 game over, 8 debrief.
+     */
+    fun onModeChanged(data: List<Int>) {
+        if (data.isEmpty()) return
+        val mode = data[0] shr 4
+        val modeChanged = mode != lastMode
+        // an LTAR that is "out" is asked again every few seconds: only a real change is worth a log line
+        if (modeChanged || gameState == GameState.STARTING) {
+            Log.i("LtarProbe", "GAME mode %s (state %s)".format(data.joinToString(" ") { "%02X".format(it) }, gameState))
+        }
+        lastMode = mode
+        when (mode) {
+            0 -> setGameState(GameState.IDLE)
+            // a stray setup block while our own start is under way is not "game left"
+            2 -> if (gameState != GameState.STARTING) setGameState(GameState.IDLE)
+            4 -> if (gameState == GameState.IDLE) setGameState(GameState.STARTING)
+            5 -> setGameState(GameState.PLAYING)
+            // also when the app meets an LTAR that is already out: it shows "Game over", not a Start Game it cannot use
+            6, 7, 8 -> if (gameState == GameState.PLAYING || gameState == GameState.IDLE) setGameState(GameState.OVER)
+        }
+        // the Start Game button depends on the mode (canStartGame) even when the game state itself stayed the same
+        if (modeChanged) mainHandler.post { listener?.onGameStateChanged() }
+    }
+
     private var lastHealth: Int? = null
+    private var lastHealthForGameOver: Int? = null
     private var lastAmmo: Int? = null
     private var lastTeamPollMs = 0L
     private var pollGeneration = 0
@@ -94,6 +214,14 @@ object GunState {
         ammo = b3
         shieldActive = (b1 and 0x04) != 0
         shieldPool = b6
+
+        // Game over: health went from above 0 to 0 while playing. Needs the observed drop (not just "is 0"): the status
+        // right after a start can still carry the last game's 0.
+        val before = lastHealthForGameOver
+        lastHealthForGameOver = b2
+        if (gameState == GameState.PLAYING && before != null && before > 0 && b2 == 0) {
+            setGameState(GameState.OVER)
+        }
 
         mainHandler.post {
             listener?.onStatsUpdated(hit)
@@ -159,4 +287,7 @@ interface GunStateListener {
     fun onTeamSyncing()
     fun onTeamConfirmed(team: Int)
     fun onTeamTimeout()
+
+    /** The game state ([GunState.gameState]) or the link ([GunState.linkReady]) changed; always on the main thread. */
+    fun onGameStateChanged() {}
 }
